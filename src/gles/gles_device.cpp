@@ -229,6 +229,14 @@ namespace conduit::gles {
         features_.base_vertex =
             (level >= 32 || ext("GL_OES_draw_elements_base_vertex") || ext("GL_EXT_draw_elements_base_vertex")) &&
             gl_.glDrawElementsBaseVertex && gl_.glDrawElementsInstancedBaseVertex;
+        features_.base_instance =
+            !web &&
+            (desktop && (gl_level >= 42 || ext("GL_ARB_base_instance"))) &&
+            gl_.glDrawArraysInstancedBaseInstance && gl_.glDrawElementsInstancedBaseVertexBaseInstance;
+        features_.buffer_storage =
+            !web &&
+            (desktop && (gl_level >= 44 || ext("GL_ARB_buffer_storage") || ext("GL_EXT_buffer_storage"))) &&
+            gl_.glBufferStorage && gl_.glMapBufferRange && gl_.glUnmapBuffer;
         features_.storage_images = level >= 31 && gl_.glBindImageTexture && gl_.glMemoryBarrier;
         features_.indexed_blend =
 #ifndef __EMSCRIPTEN__
@@ -415,6 +423,10 @@ namespace conduit::gles {
             gl_.glGenFramebuffers(2, fbos);
             scratch_read_ = fbos[0];
             scratch_draw_ = fbos[1];
+            push_slots_.resize(std::max(1u, options_.frames_in_flight));
+            active_gl_slot_ = 0;
+            current_gl_frame_ = 1;
+            gpu_completed_frame_ = 0;
 
             // Transient uniform pages are allocated on first use.
             drain_errors();
@@ -509,38 +521,72 @@ namespace conduit::gles {
         const bool cpu_side = desc.memory != memory_class::gpu_only;
         if (cpu_side)
             b.shadow.assign(size, 0);
-        if (desc.memory != memory_class::readback) {
-            const bool stream = desc.memory == memory_class::upload || desc.memory == memory_class::gpu_mappable;
-            const bool ok = thread_.call([&] {
-                gl_.glGenBuffers(1, &b.gl);
-                GLenum target = GL_COPY_WRITE_BUFFER;
-#ifdef __EMSCRIPTEN__
-                // WebGL permanently classifies a buffer at its first bind, including COPY_WRITE.
-                // Copy targets can subsequently transfer index data without disturbing VAO state.
-                if (element_array(desc.usage)) {
-                    target = GL_ELEMENT_ARRAY_BUFFER;
-                    gl_.glBindVertexArray(vao_);
-                    cache_.element_buffer = b.gl;
-                }
-#endif
-                bind_transfer_buffer(target, b.gl);
-                gl_.glBufferData(target, static_cast<GLsizeiptr>(size), nullptr,
-                                 stream ? GL_STREAM_DRAW : GL_DYNAMIC_DRAW);
-                return gl_.glGetError() == GL_NO_ERROR;
-            });
-            if (!ok) {
-                thread_.post([this, id = b.gl] {
-                    forget_buffer(id);
-                    gl_.glDeleteBuffers(1, &id);
-                });
-                report_error("CreateBuffer: the driver could not allocate " + std::to_string(size) + " bytes");
-                return {};
-            }
-        }
+        b.has_gl = desc.memory != memory_class::readback;
+        const bool persistent_upload =
+            features_.buffer_storage &&
+            (desc.memory == memory_class::upload || desc.memory == memory_class::gpu_mappable);
+        const bool stream = desc.memory == memory_class::upload || desc.memory == memory_class::gpu_mappable;
         buffer_bytes_ += size;
         live_buffers_++;
         const buffer_handle h = buffers_.alloc(std::move(b));
         buffers_.get(h)->desc.name = buffers_.get(h)->name.c_str();
+        if (desc.memory != memory_class::readback) {
+            const auto init_gl = [this, h, usage = desc.usage, size, stream, persistent_upload] {
+                buffer* buf = buffers_.get(h);
+                if (!buf)
+                    return true;
+                gl_.glGenBuffers(1, &buf->gl);
+                GLenum target = GL_COPY_WRITE_BUFFER;
+#ifdef __EMSCRIPTEN__
+                // WebGL permanently classifies a buffer at its first bind, including COPY_WRITE.
+                // Copy targets can subsequently transfer index data without disturbing VAO state.
+                if (element_array(usage)) {
+                    target = GL_ELEMENT_ARRAY_BUFFER;
+                    gl_.glBindVertexArray(vao_);
+                    cache_.element_buffer = buf->gl;
+                }
+#else
+                (void)usage;
+#endif
+                bind_transfer_buffer(target, buf->gl);
+                if (persistent_upload) {
+                    const GLbitfield flags =
+                        GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT | GL_DYNAMIC_STORAGE_BIT;
+                    gl_.glBufferStorage(target, static_cast<GLsizeiptr>(size), nullptr, flags);
+                    buf->mapped = static_cast<uint8_t*>(gl_.glMapBufferRange(
+                        target, 0, static_cast<GLsizeiptr>(size),
+                        GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT));
+                } else {
+                    gl_.glBufferData(target, static_cast<GLsizeiptr>(size), nullptr,
+                                     stream ? GL_STREAM_DRAW : GL_DYNAMIC_DRAW);
+                }
+                return !options_.validation || gl_.glGetError() == GL_NO_ERROR;
+            };
+            bool ok = true;
+            if (!options_.validation && size <= (16ull << 20)) {
+                thread_.post([init_gl] { (void)init_gl(); });
+            } else {
+                ok = thread_.call(init_gl);
+            }
+            if (!ok) {
+                GLuint failed_id = 0;
+                {
+                    buffer removed;
+                    if (buffers_.free(h, &removed))
+                        failed_id = removed.gl;
+                }
+                buffer_bytes_ -= size;
+                live_buffers_--;
+                if (failed_id) {
+                    thread_.post([this, id = failed_id] {
+                        forget_buffer(id);
+                        gl_.glDeleteBuffers(1, &id);
+                    });
+                }
+                report_error("CreateBuffer: the driver could not allocate " + std::to_string(size) + " bytes");
+                return {};
+            }
+        }
         return h;
     }
 
@@ -708,6 +754,10 @@ namespace conduit::gles {
             if (!buffers_.free(h, &b))
                 return;
             if (b.gl) {
+                if (b.mapped && gl_.glUnmapBuffer) {
+                    bind_transfer_buffer(GL_COPY_WRITE_BUFFER, b.gl);
+                    gl_.glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+                }
                 forget_buffer(b.gl);
                 gl_.glDeleteBuffers(1, &b.gl);
             }
@@ -746,6 +796,14 @@ namespace conduit::gles {
             if (t.renderbuffer)
                 gl_.glDeleteRenderbuffers(1, &t.gl);
             else {
+                if (const auto it = present_fbos_.find(t.gl); it != present_fbos_.end()) {
+                    if (cache_.read_framebuffer == it->second)
+                        cache_.read_framebuffer = ~0u;
+                    if (cache_.draw_framebuffer == it->second)
+                        cache_.draw_framebuffer = ~0u;
+                    gl_.glDeleteFramebuffers(1, &it->second);
+                    present_fbos_.erase(it);
+                }
                 for (uint32_t u = 0; u < cache_.unit_texture.size(); u++)
                     if (cache_.unit_texture[u] == t.gl && cache_.unit_target[u] == t.target)
                         cache_.unit_texture[u] = 0;
@@ -829,8 +887,13 @@ namespace conduit::gles {
 
     void device::release_all() {
         const auto delete_buffer = [&](buffer_handle, buffer& b) {
-            if (b.gl)
+            if (b.gl) {
+                if (b.mapped && gl_.glUnmapBuffer) {
+                    bind_transfer_buffer(GL_COPY_WRITE_BUFFER, b.gl);
+                    gl_.glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+                }
                 gl_.glDeleteBuffers(1, &b.gl);
+            }
         };
         buffers_.for_each(delete_buffer);
         textures_.for_each([&](texture_handle, texture& t) {
@@ -851,13 +914,30 @@ namespace conduit::gles {
         for (auto& [key, fb] : framebuffers_)
             gl_.glDeleteFramebuffers(1, &fb.id);
         framebuffers_.clear();
+        for (auto& [tex, fbo] : present_fbos_)
+            gl_.glDeleteFramebuffers(1, &fbo);
+        present_fbos_.clear();
         last_framebuffer_ = nullptr;
         gl_.glDeleteFramebuffers(1, &scratch_read_);
         gl_.glDeleteFramebuffers(1, &scratch_draw_);
         gl_.glDeleteSamplers(1, &default_sampler_);
-        if (!push_buffers_.empty())
-            gl_.glDeleteBuffers(static_cast<GLsizei>(push_buffers_.size()), push_buffers_.data());
-        push_buffers_.clear();
+        for (push_slot_state& slot : push_slots_) {
+            if (slot.sync) {
+                gl_.glDeleteSync(slot.sync);
+                slot.sync = nullptr;
+            }
+            for (const push_page_gl& page : slot.buffers) {
+                if (page.buffer) {
+                    if (page.mapped && gl_.glUnmapBuffer) {
+                        bind_transfer_buffer(GL_COPY_WRITE_BUFFER, page.buffer);
+                        gl_.glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+                    }
+                    gl_.glDeleteBuffers(1, &page.buffer);
+                }
+            }
+            slot.buffers.clear();
+        }
+        push_slots_.clear();
         gl_.glDeleteVertexArrays(1, &vao_);
     }
 
@@ -880,7 +960,7 @@ namespace conduit::gles {
     // reaches the buffer in order with the work submitted before and after
     void device::flush(buffer_handle handle, uint64_t offset, uint64_t size) {
         buffer* b = buffers_.get(handle);
-        if (!b || b->shadow.empty() || b->desc.memory == memory_class::readback || !b->gl)
+        if (!b || b->shadow.empty() || b->desc.memory == memory_class::readback || !b->has_gl)
             return;
         const uint64_t lo = std::min<uint64_t>(offset & ~uint64_t{3}, b->size);
         const uint64_t hi = std::min(align_up(offset + (size ? size : b->size - lo), 4), b->size);
@@ -889,6 +969,8 @@ namespace conduit::gles {
 #ifdef __EMSCRIPTEN__
         // WebGL's command thread executes inline, so bufferSubData consumes the shadow
         // before this call returns. Native GLES must keep its deferred snapshot.
+        if (!b->gl)
+            return;
         b->flushed = true;
         bind_transfer_buffer(GL_COPY_WRITE_BUFFER, b->gl);
         gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(lo), static_cast<GLsizeiptr>(hi - lo),
@@ -898,12 +980,17 @@ namespace conduit::gles {
         auto copy = upload_snapshots_.copy_unique(b->shadow.data() + lo, static_cast<size_t>(hi - lo));
         thread_.post([this, handle, lo, copy = std::move(copy)] {
             buffer* target = buffers_.get(handle);
-            if (!target)
+            if (!target || !target->gl)
                 return;
             target->flushed = true;
-            bind_transfer_buffer(GL_COPY_WRITE_BUFFER, target->gl);
-            gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(lo), static_cast<GLsizeiptr>(copy->size()),
-                                copy->data());
+            if (target->mapped && target->last_flush_frame <= gpu_completed_frame_) {
+                std::memcpy(target->mapped + lo, copy->data(), copy->size());
+            } else {
+                bind_transfer_buffer(GL_COPY_WRITE_BUFFER, target->gl);
+                gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(lo),
+                                    static_cast<GLsizeiptr>(copy->size()), copy->data());
+            }
+            target->last_flush_frame = current_gl_frame_;
         });
     }
 
@@ -1031,20 +1118,54 @@ namespace conduit::gles {
             signal_now(s.fence, s.value);
     }
 
+    void device::switch_gl_slot(uint32_t slot) {
+        if (push_slots_.empty())
+            return;
+        slot %= static_cast<uint32_t>(push_slots_.size());
+        active_gl_slot_ = slot;
+        current_gl_frame_++;
+        push_slot_state& st = push_slots_[slot];
+        if (st.sync) {
+            gl_.glClientWaitSync(st.sync, GL_SYNC_FLUSH_COMMANDS_BIT, 5'000'000'000ull);
+            gl_.glDeleteSync(st.sync);
+            st.sync = nullptr;
+            gpu_completed_frame_ = std::max(gpu_completed_frame_, st.frame);
+        }
+        st.pages.begin_stream();
+    }
+
     void device::begin_frame() {
         frame_++;
         const uint64_t behind = std::max(1u, options_.frames_in_flight);
         if (frame_ > behind && !wait_now(frame_fence_, frame_ - behind, 10'000'000'000ull))
             report_error("begin_frame waited 10 seconds for the GL thread to finish an earlier frame");
+        thread_.post([this, slot = frame_slot()] { switch_gl_slot(slot); });
     }
 
     void device::end_frame() {
-        thread_.post([this, fence = frame_fence_, value = frame_] { signal_now(fence, value); });
+        thread_.post([this, fence = frame_fence_, value = frame_, slot = frame_slot()] {
+            if (!push_slots_.empty() && gl_.glFenceSync) {
+                push_slot_state& st = push_slots_[slot % static_cast<uint32_t>(push_slots_.size())];
+                if (st.sync)
+                    gl_.glDeleteSync(st.sync);
+                st.sync = gl_.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                st.frame = current_gl_frame_;
+                gl_.glFlush();
+            }
+            signal_now(fence, value);
+        });
     }
 
     void device::wait_idle() {
         thread_.call([this] {
             gl_.glFinish();
+            for (push_slot_state& st : push_slots_) {
+                if (st.sync) {
+                    gl_.glDeleteSync(st.sync);
+                    st.sync = nullptr;
+                }
+                gpu_completed_frame_ = std::max(gpu_completed_frame_, st.frame);
+            }
             return 0;
         });
     }

@@ -163,13 +163,13 @@ namespace conduit::vk {
                 if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
                     if (r == VK_SUBOPTIMAL_KHR)
                         needs_rebuild_ = true;
-                    ring_ = (ring_ + 1) % acquire_sems_.size();
-                    dev_.set_pending_acquire(sem);
-                    acquired_ = true;
                     if (index_ >= handles_.size()) {
                         needs_rebuild_ = true;
                         return false;
                     }
+                    ring_ = (ring_ + 1) % acquire_sems_.size();
+                    dev_.set_pending_acquire(sem, index_ < render_done_.size() ? render_done_[index_] : VK_NULL_HANDLE);
+                    acquired_ = true;
                     out.texture = handles_[index_];
                     out.index = index_;
                     return true;
@@ -253,6 +253,8 @@ namespace conduit::vk {
                 return;
             acquired_ = false;
             const VkSemaphore sem = dev_.pending_acquire_.exchange(VK_NULL_HANDLE);
+            dev_.pending_present_.exchange(VK_NULL_HANDLE);
+            dev_.present_signaled_.exchange(VK_NULL_HANDLE);
             if (sem != VK_NULL_HANDLE)
                 dev_.queue_submit(dev_.queues_[0], {}, {}, {}, sem, VK_NULL_HANDLE);
         }

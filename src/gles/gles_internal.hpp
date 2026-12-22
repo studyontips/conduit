@@ -61,6 +61,9 @@ namespace conduit::gles {
         // set on the GL thread once the application has flushed the buffer: from then on flush() is what brings its
         // writes across, and binds no longer upload from the shadow
         bool flushed = false;
+        bool has_gl = false;
+        uint8_t* mapped = nullptr;
+        uint64_t last_flush_frame = 0;
     };
 
     struct texture {
@@ -231,6 +234,8 @@ namespace conduit::gles {
         bool map_range = false;
         bool vsync_off = false;
         bool base_vertex = false;         // ES 3.2 or OES/EXT_draw_elements_base_vertex
+        bool base_instance = false;       // GL 4.2 or ARB_base_instance
+        bool buffer_storage = false;      // GL 4.4 or ARB/EXT_buffer_storage
         bool multi_draw_indirect = false; // EXT_multi_draw_indirect
         bool indirect_count = false;      // GL 4.6 or ARB_indirect_parameters
     };
@@ -519,8 +524,11 @@ namespace conduit::gles {
         struct push_range {
             GLuint buffer;
             uint64_t offset;
+            uint8_t* mapped;
         };
         push_range push_alloc(uint64_t bytes);
+        void switch_gl_slot(uint32_t slot);
+        uint64_t gpu_completed_frame() const { return gpu_completed_frame_; }
         void present_texture(texture_handle texture, gl_surface& surface, present_mode mode);
         void execute(const std::vector<detail::command_bytes>& streams, const std::vector<fence_op>& waits,
                      const std::vector<fence_op>& signals);
@@ -585,8 +593,22 @@ namespace conduit::gles {
         GLuint vao_ = 0;
         GLuint default_sampler_ = 0;
         GLuint scratch_read_ = 0, scratch_draw_ = 0;
-        detail::upload_pages push_pages_;
-        std::vector<GLuint> push_buffers_;
+        struct push_page_gl {
+            GLuint buffer = 0;
+            uint64_t capacity = 0;
+            uint8_t* mapped = nullptr;
+        };
+        struct push_slot_state {
+            detail::upload_pages pages;
+            std::vector<push_page_gl> buffers;
+            GLsync sync = nullptr;
+            uint64_t frame = 0;
+        };
+        std::vector<push_slot_state> push_slots_;
+        uint32_t active_gl_slot_ = 0;
+        uint64_t current_gl_frame_ = 1;
+        uint64_t gpu_completed_frame_ = 0;
+        std::unordered_map<GLuint, GLuint> present_fbos_;
         std::map<std::array<uint64_t, max_color_targets + 1>, framebuffer> framebuffers_;
         const framebuffer* last_framebuffer_ = nullptr;
 

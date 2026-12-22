@@ -660,6 +660,8 @@ namespace conduit {
         p.upload_ring_bytes = tier_ring[static_cast<size_t>(p.tier)];
         if (load == workload::texture_heavy)
             p.upload_ring_bytes *= 2;
+        if (!system.mobile() && !system.browser() && system.memory_bytes > (4ull << 30))
+            p.upload_ring_bytes = (std::max)(p.upload_ring_bytes, uint64_t{12} << 20);
         if (constrained)
             p.upload_ring_bytes = (std::min)(
                 p.upload_ring_bytes,

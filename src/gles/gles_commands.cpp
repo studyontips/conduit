@@ -452,19 +452,38 @@ namespace conduit::gles {
 
     device::push_range device::push_alloc(uint64_t bytes) {
         const uint64_t alignment = std::max<uint64_t>(caps_.limits.uniform_buffer_alignment, 16);
-        const auto slot = push_pages_.allocate(bytes, alignment);
-        if (slot.page >= push_buffers_.size()) {
-            push_buffers_.resize(slot.page + 1);
-            gl_.glGenBuffers(1, &push_buffers_[slot.page]);
+        push_slot_state& st = push_slots_[active_gl_slot_];
+        const auto slot = st.pages.allocate(bytes, alignment);
+        if (slot.page >= st.buffers.size())
+            st.buffers.resize(slot.page + 1);
+        push_page_gl& page = st.buffers[slot.page];
+        if (!page.buffer)
+            gl_.glGenBuffers(1, &page.buffer);
+        if (features_.buffer_storage) {
+            if (page.capacity < slot.capacity) {
+                if (page.mapped && gl_.glUnmapBuffer) {
+                    bind_transfer_buffer(GL_COPY_WRITE_BUFFER, page.buffer);
+                    gl_.glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+                }
+                gl_.glDeleteBuffers(1, &page.buffer);
+                gl_.glGenBuffers(1, &page.buffer);
+                bind_transfer_buffer(GL_COPY_WRITE_BUFFER, page.buffer);
+                const GLbitfield flags =
+                    GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT | GL_DYNAMIC_STORAGE_BIT;
+                gl_.glBufferStorage(GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(slot.capacity), nullptr, flags);
+                page.mapped = static_cast<uint8_t*>(gl_.glMapBufferRange(
+                    GL_COPY_WRITE_BUFFER, 0, static_cast<GLsizeiptr>(slot.capacity),
+                    GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT));
+                page.capacity = slot.capacity;
+            }
+            return {page.buffer, slot.offset, page.mapped ? page.mapped + slot.offset : nullptr};
         }
-        const GLuint buffer = push_buffers_[slot.page];
-        if (slot.reset_store) {
-            // The planner only replaces pages unused by this replay. Earlier
-            // queued draws retain their old store through GL buffer orphaning.
-            bind_transfer_buffer(GL_COPY_WRITE_BUFFER, buffer);
+        if (slot.reset_store || page.capacity < slot.capacity) {
+            bind_transfer_buffer(GL_COPY_WRITE_BUFFER, page.buffer);
             gl_.glBufferData(GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(slot.capacity), nullptr, GL_STREAM_DRAW);
+            page.capacity = slot.capacity;
         }
-        return {buffer, slot.offset};
+        return {page.buffer, slot.offset, nullptr};
     }
 
     const framebuffer* device::framebuffer_for(const std::array<uint64_t, max_color_targets + 1>& key,
@@ -538,9 +557,15 @@ namespace conduit::gles {
         surface.extent(dw, dh);
 
         use_scissor_test(false);
-        bind_framebuffer(GL_READ_FRAMEBUFFER, scratch_read_);
-        gl_.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->gl, 0);
-        gl_.glReadBuffer(GL_COLOR_ATTACHMENT0);
+        GLuint& read_fbo = present_fbos_[t->gl];
+        if (!read_fbo) {
+            gl_.glGenFramebuffers(1, &read_fbo);
+            bind_framebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+            gl_.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->gl, 0);
+            gl_.glReadBuffer(GL_COLOR_ATTACHMENT0);
+        } else {
+            bind_framebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+        }
         bind_framebuffer(GL_DRAW_FRAMEBUFFER, 0);
         // the image is stored top row first, the window wants the bottom row first
         const GLint sw = static_cast<GLint>(t->desc.width), sh = static_cast<GLint>(t->desc.height);
@@ -551,7 +576,6 @@ namespace conduit::gles {
                               sw == static_cast<GLint>(dw) && sh == static_cast<GLint>(dh) ? GL_NEAREST : GL_LINEAR);
         if (features_.desktop)
             gl_.glEnable(0x8DB9 /* GL_FRAMEBUFFER_SRGB */);
-        gl_.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
         surface.swap();
     }
 
@@ -1679,12 +1703,17 @@ namespace conduit::gles {
                     // an offset GL cannot bind at: bind a copy
                     const auto range = dev_.push_alloc(align_up(size, 16));
                     const uint64_t slot = range.offset;
-                    dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, range.buffer);
                     if (from_shadow) {
-                        gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(slot),
-                                            static_cast<GLsizeiptr>(size), buf.shadow.data() + offset);
+                        if (range.mapped) {
+                            std::memcpy(range.mapped, buf.shadow.data() + offset, size);
+                        } else {
+                            dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, range.buffer);
+                            gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(slot),
+                                                static_cast<GLsizeiptr>(size), buf.shadow.data() + offset);
+                        }
                     } else {
                         dev_.bind_transfer_buffer(GL_COPY_READ_BUFFER, buf.gl);
+                        dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, range.buffer);
                         gl_.glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
                                                 static_cast<GLintptr>(offset), static_cast<GLintptr>(slot),
                                                 static_cast<GLsizeiptr>(size));
@@ -1692,10 +1721,23 @@ namespace conduit::gles {
                     source = range.buffer;
                     at = static_cast<GLintptr>(slot);
                 } else if (from_shadow) {
-                    // what the application wrote is in the shadow: constant data is small, so it goes up every time
-                    dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, buf.gl);
-                    gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, at, static_cast<GLsizeiptr>(size),
-                                        buf.shadow.data() + offset);
+                    if (dev_.features().buffer_storage && size <= 4096) {
+                        const auto range = dev_.push_alloc(align_up(size, 16));
+                        if (range.mapped) {
+                            std::memcpy(range.mapped, buf.shadow.data() + offset, size);
+                            source = range.buffer;
+                            at = static_cast<GLintptr>(range.offset);
+                        } else {
+                            dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, buf.gl);
+                            gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, at, static_cast<GLsizeiptr>(size),
+                                                buf.shadow.data() + offset);
+                        }
+                    } else {
+                        // what the application wrote is in the shadow: constant data is small, so it goes up every time
+                        dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, buf.gl);
+                        gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, at, static_cast<GLsizeiptr>(size),
+                                            buf.shadow.data() + offset);
+                    }
                 }
                 bind_uniform_range(index, source, at, static_cast<GLsizeiptr>(size));
             }
@@ -1781,9 +1823,13 @@ namespace conduit::gles {
                     const uint32_t bytes = static_cast<uint32_t>(align_up(std::max(layout->push_bytes, 16u), 16));
                     const auto range = dev_.push_alloc(bytes);
                     const uint64_t at = range.offset;
-                    dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, range.buffer);
-                    gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(at), static_cast<GLsizeiptr>(bytes),
-                                        push_.data());
+                    if (range.mapped) {
+                        std::memcpy(range.mapped, push_.data(), bytes);
+                    } else {
+                        dev_.bind_transfer_buffer(GL_COPY_WRITE_BUFFER, range.buffer);
+                        gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(at),
+                                            static_cast<GLsizeiptr>(bytes), push_.data());
+                    }
                     bind_uniform_range(layout->push_slot, range.buffer, static_cast<GLintptr>(at),
                                        static_cast<GLsizeiptr>(bytes));
                     push_dirty_ = false;
@@ -1960,10 +2006,15 @@ namespace conduit::gles {
 
             void draw(const p_draw& a) {
                 int64_t shift = 0;
-                if (!prepare_draw(0, a.first_instance, shift_by::first_vertex, a.first_vertex, shift))
+                const uint32_t attrib_instance = dev_.features().base_instance ? 0u : a.first_instance;
+                if (!prepare_draw(0, attrib_instance, shift_by::first_vertex, a.first_vertex, shift))
                     return;
                 const GLint first = static_cast<GLint>(a.first_vertex + shift);
-                if (a.instance_count == 1)
+                if (dev_.features().base_instance && a.first_instance != 0)
+                    gl_.glDrawArraysInstancedBaseInstance(pipeline_->topology, first,
+                                                          static_cast<GLsizei>(a.vertex_count),
+                                                          static_cast<GLsizei>(a.instance_count), a.first_instance);
+                else if (a.instance_count == 1)
                     gl_.glDrawArrays(pipeline_->topology, first, static_cast<GLsizei>(a.vertex_count));
                 else
                     gl_.glDrawArraysInstanced(pipeline_->topology, first, static_cast<GLsizei>(a.vertex_count),
@@ -1992,7 +2043,8 @@ namespace conduit::gles {
             void draw_indexed(const p_draw_indexed& a) {
                 int64_t shift = 0;
                 const shift_by how = dev_.features().base_vertex ? shift_by::base_vertex : shift_by::none;
-                if (!prepare_draw(a.vertex_offset, a.first_instance, how, 0, shift) || !bind_index_buffer())
+                const uint32_t attrib_instance = dev_.features().base_instance ? 0u : a.first_instance;
+                if (!prepare_draw(a.vertex_offset, attrib_instance, how, 0, shift) || !bind_index_buffer())
                     return;
                 const bool wide = index_type_ == index_type::u32;
                 const uint64_t offset = index_offset_ + static_cast<uint64_t>(a.first_index) * (wide ? 4 : 2);
@@ -2000,7 +2052,10 @@ namespace conduit::gles {
                 const GLenum type = wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
                 const auto count = static_cast<GLsizei>(a.index_count);
                 const auto instances = static_cast<GLsizei>(a.instance_count);
-                if (shift != 0 && a.instance_count == 1)
+                if (dev_.features().base_instance && a.first_instance != 0)
+                    gl_.glDrawElementsInstancedBaseVertexBaseInstance(
+                        pipeline_->topology, count, type, at, instances, static_cast<GLint>(shift), a.first_instance);
+                else if (shift != 0 && a.instance_count == 1)
                     gl_.glDrawElementsBaseVertex(pipeline_->topology, count, type, at, static_cast<GLint>(shift));
                 else if (shift != 0)
                     gl_.glDrawElementsInstancedBaseVertex(pipeline_->topology, count, type, at, instances,
@@ -2124,7 +2179,8 @@ namespace conduit::gles {
     }
 
     void device::replay(const detail::command_bytes& stream) {
-        push_pages_.begin_stream();
+        if (!push_slots_.empty())
+            push_slots_[active_gl_slot_].pages.begin_stream();
         replayer r(*this);
         r.run(stream);
     }

@@ -2017,10 +2017,13 @@ namespace conduit::vk {
             if (fence_rec* f = fences_.get(s.fence))
                 signals.push_back({f->timeline.get(), s.value});
         VkSemaphore acquire = VK_NULL_HANDLE;
-        if (queue_type == conduit::queue_type::graphics && desc.wait_for_swapchain)
+        VkSemaphore present_signal = VK_NULL_HANDLE;
+        if (queue_type == conduit::queue_type::graphics && desc.wait_for_swapchain) {
             acquire = pending_acquire_.exchange(VK_NULL_HANDLE);
+            present_signal = pending_present_.exchange(VK_NULL_HANDLE);
+        }
 
-        const VkResult r = queue_submit(q, cmds, waits, signals, acquire, VK_NULL_HANDLE);
+        const VkResult r = queue_submit(q, cmds, waits, signals, acquire, present_signal);
         if (r != VK_SUCCESS) {
             report_error("queue submit failed (" + std::to_string(r) + ")");
             if (r == VK_ERROR_DEVICE_LOST) {
@@ -2028,10 +2031,15 @@ namespace conduit::vk {
             }
             return;
         }
+        if (present_signal != VK_NULL_HANDLE)
+            present_signaled_.store(present_signal);
         counters_.count_submit();
     }
 
     void device::submit_present(VkSemaphore render_done) {
+        if (present_signaled_.exchange(VK_NULL_HANDLE) == render_done)
+            return;
+        pending_present_.exchange(VK_NULL_HANDLE);
         VkSemaphore acquire = pending_acquire_.exchange(VK_NULL_HANDLE);
         const VkResult r = queue_submit(queues_[0], {}, {}, {}, acquire, render_done);
         if (r != VK_SUCCESS) {

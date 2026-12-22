@@ -411,7 +411,11 @@ namespace conduit::vk {
         void retire(std::function<void()> fn);
         void report_error(const std::string& message);
         queue_serials completed();
-        void set_pending_acquire(VkSemaphore s) { pending_acquire_ = s; }
+        void set_pending_acquire(VkSemaphore s, VkSemaphore present_done = VK_NULL_HANDLE) {
+            pending_acquire_ = s;
+            pending_present_ = present_done;
+            present_signaled_ = VK_NULL_HANDLE;
+        }
         void submit_present(VkSemaphore render_done);
 
         // paths that depend on what the driver has. Vulkan 1.3 (or the KHR extensions on 1.2) takes the first
@@ -553,6 +557,8 @@ namespace conduit::vk {
         uint32_t slot_ = 0;
         std::vector<queue_serials> slot_serials_;
         std::atomic<VkSemaphore> pending_acquire_{VK_NULL_HANDLE};
+        std::atomic<VkSemaphore> pending_present_{VK_NULL_HANDLE};
+        std::atomic<VkSemaphore> present_signaled_{VK_NULL_HANDLE};
         std::atomic<bool> lost_{false};
     };
 

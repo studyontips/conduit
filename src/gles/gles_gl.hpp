@@ -141,6 +141,10 @@
     X(glMultiDrawElementsIndirectCount, void, (GLenum, GLenum, const void*, GLintptr, GLsizei, GLsizei))               \
     X(glDrawElementsBaseVertex, void, (GLenum, GLsizei, GLenum, const void*, GLint))                                   \
     X(glDrawElementsInstancedBaseVertex, void, (GLenum, GLsizei, GLenum, const void*, GLsizei, GLint))                 \
+    X(glDrawArraysInstancedBaseInstance, void, (GLenum, GLint, GLsizei, GLsizei, GLuint))                              \
+    X(glDrawElementsInstancedBaseVertexBaseInstance, void,                                                             \
+      (GLenum, GLsizei, GLenum, const void*, GLsizei, GLint, GLuint))                                                  \
+    X(glBufferStorage, void, (GLenum, GLsizeiptr, const void*, GLbitfield))                                            \
     X(glMemoryBarrier, void, (GLbitfield))                                                                             \
     X(glBindImageTexture, void, (GLuint, GLuint, GLint, GLboolean, GLint, GLenum, GLenum))                             \
     X(glCopyImageSubData, void,                                                                                        \
@@ -168,6 +172,15 @@
 #endif
 #ifndef GL_PARAMETER_BUFFER
 #define GL_PARAMETER_BUFFER 0x80EE
+#endif
+#ifndef GL_MAP_PERSISTENT_BIT
+#define GL_MAP_PERSISTENT_BIT 0x0040
+#endif
+#ifndef GL_MAP_COHERENT_BIT
+#define GL_MAP_COHERENT_BIT 0x0080
+#endif
+#ifndef GL_DYNAMIC_STORAGE_BIT
+#define GL_DYNAMIC_STORAGE_BIT 0x0100
 #endif
 #ifndef GL_COMPUTE_SHADER
 #define GL_COMPUTE_SHADER 0x91B9
