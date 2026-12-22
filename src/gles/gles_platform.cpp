@@ -541,9 +541,11 @@ namespace conduit::gles {
 #else
                 constexpr EGLint alpha = 0;
 #endif
-                const auto renderables = desktop_
-                                             ? std::initializer_list<EGLint>{EGL_OPENGL_BIT}
-                                             : std::initializer_list<EGLint>{EGL_OPENGL_ES3_BIT, EGL_OPENGL_ES2_BIT};
+                static constexpr EGLint kDesktopRenderables[] = {EGL_OPENGL_BIT};
+                static constexpr EGLint kEsRenderables[] = {EGL_OPENGL_ES3_BIT, EGL_OPENGL_ES2_BIT};
+                const auto renderables =
+                    desktop_ ? std::span<const EGLint>(kDesktopRenderables)
+                             : std::span<const EGLint>(kEsRenderables);
                 for (const EGLint renderable : renderables) {
                     for (const EGLint surface_types : {EGL_WINDOW_BIT | EGL_PBUFFER_BIT, EGL_WINDOW_BIT}) {
                         const EGLint attributes[] = {EGL_SURFACE_TYPE,
@@ -702,7 +704,7 @@ namespace conduit::gles {
                 const EGLint attributes[] = {EGL_SURFACE_TYPE,
                                              EGL_WINDOW_BIT,
                                              EGL_RENDERABLE_TYPE,
-                                             EGL_OPENGL_ES3_BIT,
+                                             desktop_ ? EGL_OPENGL_BIT : EGL_OPENGL_ES3_BIT,
                                              EGL_RED_SIZE,
                                              8,
                                              EGL_GREEN_SIZE,
