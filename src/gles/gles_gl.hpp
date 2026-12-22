@@ -138,6 +138,7 @@
     X(glDrawElementsIndirect, void, (GLenum, GLenum, const void*))                                                     \
     X(glDrawArraysIndirect, void, (GLenum, const void*))                                                               \
     X(glMultiDrawElementsIndirect, void, (GLenum, GLenum, const void*, GLsizei, GLsizei))                              \
+    X(glMultiDrawElementsIndirectCount, void, (GLenum, GLenum, const void*, GLintptr, GLsizei, GLsizei))               \
     X(glDrawElementsBaseVertex, void, (GLenum, GLsizei, GLenum, const void*, GLint))                                   \
     X(glDrawElementsInstancedBaseVertex, void, (GLenum, GLsizei, GLenum, const void*, GLsizei, GLint))                 \
     X(glMemoryBarrier, void, (GLbitfield))                                                                             \
@@ -164,6 +165,9 @@
 #endif
 #ifndef GL_DISPATCH_INDIRECT_BUFFER
 #define GL_DISPATCH_INDIRECT_BUFFER 0x90EE
+#endif
+#ifndef GL_PARAMETER_BUFFER
+#define GL_PARAMETER_BUFFER 0x80EE
 #endif
 #ifndef GL_COMPUTE_SHADER
 #define GL_COMPUTE_SHADER 0x91B9
@@ -265,6 +269,10 @@ namespace conduit::gles {
                 if (void* p = get_proc(base))
                     return p;
                 std::string name = base;
+                if (desktop) {
+                    if (void* p = get_proc((name + "ARB").c_str()))
+                        return p;
+                }
                 if (void* p = get_proc((name + "EXT").c_str()))
                     return p;
                 return get_proc((name + "OES").c_str());

@@ -223,6 +223,9 @@ namespace conduit::gles {
         features_.indirect = level >= 31 && gl_.glDrawElementsIndirect;
         features_.multi_draw_indirect =
             features_.indirect && ext("GL_EXT_multi_draw_indirect") && gl_.glMultiDrawElementsIndirect;
+        features_.indirect_count = desktop && features_.indirect &&
+                                   (gl_level >= 46 || ext("GL_ARB_indirect_parameters")) &&
+                                   gl_.glMultiDrawElementsIndirectCount;
         features_.base_vertex =
             (level >= 32 || ext("GL_OES_draw_elements_base_vertex") || ext("GL_EXT_draw_elements_base_vertex")) &&
             gl_.glDrawElementsBaseVertex && gl_.glDrawElementsInstancedBaseVertex;
@@ -305,6 +308,8 @@ namespace conduit::gles {
         device_features& f = caps_.features;
         // only where one call really issues the batch; plain indirect draws are replayed one by one
         f.multi_draw_indirect = features_.multi_draw_indirect;
+        f.draw_indirect_count = features_.indirect_count;
+        f.draw_indirect_first_instance = features_.desktop && (features_.major * 10 + features_.minor >= 42);
         f.indexed_indirect = features_.indirect;
         f.compute_dispatch = features_.compute;
         if (features_.tessellation) {
@@ -986,7 +991,6 @@ namespace conduit::gles {
             counters_.count_submit();
             thread_.post([this, stream = std::move(stream)]() mutable {
                 replay(stream);
-                gl_.glFlush();
                 recycle_streams(std::span<detail::command_bytes>(&stream, 1));
             });
             return;
@@ -1021,7 +1025,8 @@ namespace conduit::gles {
                 report_error("a submit waited 10 seconds on a fence that was never signalled");
         for (const detail::command_bytes& s : streams)
             replay(s);
-        gl_.glFlush();
+        if (!signals.empty())
+            gl_.glFlush();
         for (const fence_op& s : signals)
             signal_now(s.fence, s.value);
     }

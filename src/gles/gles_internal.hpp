@@ -232,6 +232,7 @@ namespace conduit::gles {
         bool vsync_off = false;
         bool base_vertex = false;         // ES 3.2 or OES/EXT_draw_elements_base_vertex
         bool multi_draw_indirect = false; // EXT_multi_draw_indirect
+        bool indirect_count = false;      // GL 4.6 or ARB_indirect_parameters
     };
 
     class device;
@@ -365,7 +366,7 @@ namespace conduit::gles {
         GLuint array_buffer = ~0u;
         GLuint element_buffer = ~0u;
         GLuint copy_read_buffer = ~0u, copy_write_buffer = ~0u;
-        GLuint draw_indirect_buffer = ~0u, dispatch_indirect_buffer = ~0u;
+        GLuint draw_indirect_buffer = ~0u, dispatch_indirect_buffer = ~0u, parameter_buffer = ~0u;
         GLfloat depth_near = -1.0f, depth_far = -1.0f;
         int unpack_row = -1, pack_row = -1;
         std::array<range_binding, 32> uniform_ranges{};
@@ -388,7 +389,7 @@ namespace conduit::gles {
             enabled_attribs = 0;
             array_buffer = element_buffer = ~0u;
             copy_read_buffer = copy_write_buffer = ~0u;
-            draw_indirect_buffer = dispatch_indirect_buffer = ~0u;
+            draw_indirect_buffer = dispatch_indirect_buffer = parameter_buffer = ~0u;
             depth_near = depth_far = -1.0f;
             unpack_row = pack_row = -1;
             uniform_ranges.fill(range_binding{});
@@ -501,6 +502,9 @@ namespace conduit::gles {
                 break;
             case GL_DISPATCH_INDIRECT_BUFFER:
                 bound = &cache_.dispatch_indirect_buffer;
+                break;
+            case GL_PARAMETER_BUFFER:
+                bound = &cache_.parameter_buffer;
                 break;
             default:
                 break;

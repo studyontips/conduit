@@ -536,6 +536,11 @@ namespace conduit {
             p.frames_in_flight = 3;
             p.decisions.push_back({"frames in flight", render_profile::verdict::enabled,
                                    "3: a discrete gpu is kept busy while the cpu prepares the next frame"});
+        } else if (!system.mobile() && !system.browser() &&
+                   (system.memory_bytes == 0 || system.memory_bytes > (4ull << 30))) {
+            p.frames_in_flight = 3;
+            p.decisions.push_back({"frames in flight", render_profile::verdict::enabled,
+                                   "3: triple-buffered frames avoid stall spikes on desktop"});
         } else {
             p.frames_in_flight = 2;
             p.decisions.push_back({"frames in flight", render_profile::verdict::enabled,

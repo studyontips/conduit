@@ -52,6 +52,7 @@ namespace conduit::gles {
             op_draw,
             op_draw_indexed,
             op_draw_indexed_indirect,
+            op_draw_indexed_indirect_count,
             op_dispatch,
             op_dispatch_indirect,
             op_resolve_queries,
@@ -122,6 +123,13 @@ namespace conduit::gles {
         struct p_indirect {
             buffer_handle args;
             uint64_t offset;
+            uint32_t max_draws, stride;
+        };
+        struct p_indirect_count {
+            buffer_handle args;
+            uint64_t offset;
+            buffer_handle count_buffer;
+            uint64_t count_offset;
             uint32_t max_draws, stride;
         };
         struct p_dispatch {
@@ -355,10 +363,25 @@ namespace conduit::gles {
         emit(op_draw_indexed_indirect, p_indirect{args, offset, max_draws, stride});
     }
 
-    // there is no GPU-side count in OpenGL ES: every slot runs, and the culling shader zeroes the ones it drops
-    void cmd_list::draw_indexed_indirect_count(buffer_handle args, uint64_t offset, buffer_handle, uint64_t,
-                                               uint32_t max_draws, uint32_t stride) {
-        draw_indexed_indirect(args, offset, max_draws, stride);
+    void cmd_list::draw_indexed_indirect_count(buffer_handle args, uint64_t offset, buffer_handle count_buffer,
+                                               uint64_t count_offset, uint32_t max_draws, uint32_t stride) {
+        if (!max_draws)
+            return;
+        if (!device_.features().indirect_count) {
+            draw_indexed_indirect(args, offset, max_draws, stride);
+            return;
+        }
+        stride = indexed_draw_stride(stride);
+        const auto* desc = device_.get_desc(args);
+        const auto* cdesc = device_.get_desc(count_buffer);
+        if (!desc || !cdesc || !valid_indexed_draw_range(*desc, {args, offset, max_draws, stride}) ||
+            count_offset + sizeof(uint32_t) > cdesc->size || stride > INT32_MAX) {
+            device_.report_error("DrawIndexedIndirectCount: invalid range");
+            return;
+        }
+        counters_.indirect++;
+        emit(op_draw_indexed_indirect_count,
+             p_indirect_count{args, offset, count_buffer, count_offset, max_draws, stride});
     }
 
     void cmd_list::dispatch(uint32_t x, uint32_t y, uint32_t z) {
@@ -410,6 +433,8 @@ namespace conduit::gles {
             cache_.draw_indirect_buffer = ~0u;
         if (cache_.dispatch_indirect_buffer == gl)
             cache_.dispatch_indirect_buffer = ~0u;
+        if (cache_.parameter_buffer == gl)
+            cache_.parameter_buffer = ~0u;
         for (range_binding& r : cache_.uniform_ranges)
             if (r.buffer == gl)
                 r = range_binding{};
@@ -666,6 +691,9 @@ namespace conduit::gles {
                     break;
                 case op_draw_indexed_indirect:
                     draw_indirect(take<p_indirect>(p, bytes));
+                    break;
+                case op_draw_indexed_indirect_count:
+                    draw_indirect_count(take<p_indirect_count>(p, bytes));
                     break;
                 case op_dispatch: {
                     const auto a = take<p_dispatch>(p, bytes);
@@ -2011,6 +2039,27 @@ namespace conduit::gles {
                 for (uint32_t i = 0; i < a.max_draws; i++)
                     gl_.glDrawElementsIndirect(pipeline_->topology, type,
                                                gl_offset(a.offset + static_cast<uint64_t>(i) * stride));
+            }
+
+            void draw_indirect_count(const p_indirect_count& a) {
+                if (!dev_.features().indirect_count || !gl_.glMultiDrawElementsIndirectCount) {
+                    draw_indirect({a.args, a.offset, a.max_draws, a.stride});
+                    return;
+                }
+                const buffer* args = dev_.buffer_of(a.args);
+                const buffer* counts = dev_.buffer_of(a.count_buffer);
+                int64_t shift = 0;
+                if (!args || !args->gl || !counts || !counts->gl ||
+                    !prepare_draw(0, 0, shift_by::none, 0, shift) || !bind_index_buffer())
+                    return;
+                dev_.bind_transfer_buffer(GL_DRAW_INDIRECT_BUFFER, args->gl);
+                dev_.bind_transfer_buffer(GL_PARAMETER_BUFFER, counts->gl);
+                const GLenum type = index_type_ == index_type::u32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+                const uint32_t stride = a.stride ? a.stride : sizeof(draw_indexed_indirect_command);
+                gl_.glMultiDrawElementsIndirectCount(
+                    pipeline_->topology, type, gl_offset(a.offset), static_cast<GLintptr>(a.count_offset),
+                    static_cast<GLsizei>(std::min<uint32_t>(a.max_draws, static_cast<uint32_t>(INT32_MAX))),
+                    static_cast<GLsizei>(stride));
             }
 
             bool prepare_dispatch() {

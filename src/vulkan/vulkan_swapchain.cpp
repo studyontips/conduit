@@ -130,8 +130,8 @@ namespace conduit::vk {
                 return false;
             if (!recover_surface())
                 return false;
-            if (swapchain_ && !needs_rebuild_) {
-                // some drivers keep handing out stale-sized images without ever reporting out-of-date
+            if (swapchain_ && !needs_rebuild_ && (++caps_poll_ % 120u) == 0u) {
+                // Periodically cross-check extent without paying a synchronous X11 query every frame.
                 VkSurfaceCapabilitiesKHR caps{};
                 const VkResult result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(dev_.physical_, surface_, &caps);
                 if (!surface_result(result))
@@ -303,6 +303,7 @@ namespace conduit::vk {
         }
 
         bool build(uint32_t width, uint32_t height) {
+            caps_poll_ = 0;
             needs_rebuild_ = true;
             if (!width || !height || !recover_surface())
                 return false;
@@ -497,6 +498,7 @@ namespace conduit::vk {
         bool hdr_active_ = false;
         bool needs_rebuild_ = false;
         bool surface_lost_ = false;
+        uint32_t caps_poll_ = 0;
         bool acquired_ = false;
         std::vector<VkImage> images_;
         std::vector<texture_handle> handles_;
