@@ -17,6 +17,10 @@ namespace conduit::metal {
                    f == format::rgba32_uint;
         }
 
+        bool is_float32_format(format f) {
+            return f == format::r32_float || f == format::rg32_float || f == format::rgba32_float;
+        }
+
         bool storage_capable(format f) {
             switch (f) {
             case format::r8_unorm:
@@ -55,7 +59,7 @@ namespace conduit::metal {
     device::device(id<MTLDevice> dev, const device_options& opts, const adapter_info& info)
         : device_(dev), options_(opts) {
         caps_.adapter = info;
-        options_.frames_in_flight = std::clamp(options_.frames_in_flight, 1u, 4u);
+        options_.frames_in_flight = std::clamp(options_.frames_in_flight, 1u, max_frames_in_flight);
         if (options_.async_pipelines) {
             const auto host = conduit::query_system();
             const uint32_t workers = conduit::detail::pipeline_worker_count(
@@ -155,6 +159,7 @@ namespace conduit::metal {
         f.texture_compression_bc = false;
 #endif
         const bool bc = f.texture_compression_bc;
+        const bool filters_float32 = device_.supports32BitFloatFiltering;
 
         for (uint32_t i = 1; i < static_cast<uint32_t>(format::count); i++) {
             const format fmt = static_cast<format>(i);
@@ -173,6 +178,8 @@ namespace conduit::metal {
                 const bool integer = is_integer_format(fmt);
                 if (!integer)
                     use = use | format_use::sampled_linear | format_use::blendable | format_use::msaa;
+                if (!integer && (filters_float32 || !is_float32_format(fmt)))
+                    use = use | format_use::mip_blit;
                 use = use | format_use::color_target;
                 if (storage_capable(fmt))
                     use = use | format_use::storage;
@@ -337,15 +344,10 @@ namespace conduit::metal {
         }
         bind_group g;
         g.layout = desc.layout;
+        g.per_frame = desc.per_frame;
         g.entries.assign(desc.entries.begin(), desc.entries.end());
-        g.indexed = !desc.per_frame && g.entries.size() <= 127;
-        if (g.indexed)
-            g.index_of.fill(-1);
-        for (size_t i = 0; g.indexed && i < g.entries.size(); i++) {
-            const bind_group_entry& e = g.entries[i];
-            if (e.array_index == 0 && e.binding < g.index_of.size() && g.index_of[e.binding] < 0)
-                g.index_of[e.binding] = static_cast<int8_t>(i);
-        }
+        if (!desc.per_frame)
+            g.lookup.assign(g.entries);
         for (size_t i = 0; i < g.entries.size(); i++) {
             const bind_group_entry& e = g.entries[i];
             if (!e.texture.texture)
@@ -361,7 +363,10 @@ namespace conduit::metal {
             }
         }
         live_bind_groups_.fetch_add(1, std::memory_order_relaxed);
-        return bind_groups_.alloc(std::move(g));
+        const bind_group_handle h = bind_groups_.alloc(std::move(g));
+        if (desc.per_frame)
+            frame_groups_.add(bind_groups_, frame_slot(), h);
+        return h;
     }
 
     pipeline_layout_handle device::create_pipeline_layout(const pipeline_layout_desc& desc) {
@@ -456,7 +461,8 @@ namespace conduit::metal {
         bind_layouts_.free(h);
     }
     void device::destroy(bind_group_handle h) {
-        if (bind_groups_.free(h))
+        const bind_group* g = bind_groups_.get(h);
+        if (g && !g->per_frame && bind_groups_.free(h))
             live_bind_groups_.fetch_sub(1, std::memory_order_relaxed);
     }
     void device::destroy(pipeline_layout_handle h) {
@@ -946,6 +952,7 @@ namespace conduit::metal {
         const uint64_t behind = (std::max)(1u, options_.frames_in_flight);
         if (frame_ > behind)
             completed_->wait(frame_serials_[(frame_ - behind) % frame_serials_.size()], 2'000'000'000ull);
+        live_bind_groups_.fetch_sub(frame_groups_.release(bind_groups_, frame_slot()), std::memory_order_relaxed);
     }
 
     void device::end_frame() {

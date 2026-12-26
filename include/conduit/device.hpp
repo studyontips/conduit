@@ -213,6 +213,12 @@ namespace conduit {
     public:
         virtual ~command_list() = default;
 
+        // On these backends a shader_write -> shader_write texture barrier
+        // orders storage accesses in the same batch as layout transitions.
+        static constexpr bool supports_storage_transition(api backend) {
+            return backend == api::vulkan || backend == api::d3d12;
+        }
+
         virtual queue_type queue() const = 0;
 
         virtual void barrier(std::span<const texture_barrier> textures, std::span<const buffer_barrier> buffers) = 0;
@@ -279,6 +285,19 @@ namespace conduit {
         virtual void* native_handle() = 0;
         // call after vendor code recorded into the native command list
         virtual void invalidate_bound_state() = 0;
+
+        // Independent resources written by the same pass. Backends may combine
+        // these dependencies into a single native synchronization command.
+        virtual void uav_barriers(std::span<const texture_handle> textures, std::span<const buffer_handle> buffers) {
+            for (auto texture : textures)
+                uav_barrier(texture);
+            for (auto buffer : buffers)
+                uav_barrier(buffer);
+        }
+
+        // Optional graphics path for a sampled mip chain in one uniform input state.
+        // Success leaves all levels shader-readable. False records no work.
+        virtual bool generate_sampled_mips(texture_handle, state) { return false; }
     };
 
     struct fence_op {

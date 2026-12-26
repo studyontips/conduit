@@ -57,6 +57,7 @@ if(CONDUIT_UWP)
     set(_conduit_tests_default OFF)
 endif()
 option(CONDUIT_BUILD_TESTS "Build the conduit tests" ${_conduit_tests_default})
+option(CONDUIT_DESCRIPTOR_TEST "Build the descriptor batch test using Vulkan headers" ON)
 option(CONDUIT_INSTALL "Generate the install target" ${CONDUIT_TOP_LEVEL})
 option(CONDUIT_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(CONDUIT_LTO "Build conduit with link-time optimization" OFF)
@@ -86,7 +87,12 @@ include(conduit_shaders)
 
 set(CONDUIT_SOURCES
     src/core.cpp
-    src/submission.cpp
+    src/indirect_draws.cpp
+    src/buffer_upload.cpp
+    src/compute_chain.cpp
+    src/render_passes.cpp
+    src/parallel_recorder.cpp
+    src/pipeline_cache.cpp
     src/queue_graph.cpp
     src/shader_library.cpp
     src/render_profile.cpp

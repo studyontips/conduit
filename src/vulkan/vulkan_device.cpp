@@ -957,6 +957,7 @@ namespace conduit::vk {
             validator_.on_destroy(h);
         if (!dynamic_rendering_) {
             std::vector<VkImageView> views;
+            views.reserve(rec.views.size());
             for (auto& [key, view] : rec.views)
                 views.push_back(view);
             forget_framebuffers(views);
@@ -1812,6 +1813,7 @@ namespace conduit::vk {
         retire([this, rec = std::move(rec)] {
             if (!dynamic_rendering_) {
                 std::vector<VkImageView> views;
+                views.reserve(rec.views.size());
                 for (auto& [key, view] : rec.views)
                     views.push_back(view);
                 forget_framebuffers(views);
@@ -2027,7 +2029,7 @@ namespace conduit::vk {
         if (r != VK_SUCCESS) {
             report_error("queue submit failed (" + std::to_string(r) + ")");
             if (r == VK_ERROR_DEVICE_LOST) {
-              lost_ = true;
+                lost_ = true;
             }
             return;
         }
@@ -2043,13 +2045,12 @@ namespace conduit::vk {
         VkSemaphore acquire = pending_acquire_.exchange(VK_NULL_HANDLE);
         const VkResult r = queue_submit(queues_[0], {}, {}, {}, acquire, render_done);
         if (r != VK_SUCCESS) {
-          report_error("present submit failed");
-          if (r == VK_ERROR_DEVICE_LOST) {
-            lost_ = true;
-          }
+            report_error("present submit failed");
+            if (r == VK_ERROR_DEVICE_LOST) {
+                lost_ = true;
+            }
         }
-    
-     }
+    }
 
     // One submission, whatever the driver offers: synchronization2 plus timeline semaphores (Vulkan 1.3, the fast
     // path), timeline semaphores with classic submits, or on Vulkan 1.1 drivers without them a VkFence per submit
@@ -2472,7 +2473,7 @@ namespace conduit::vk {
     // kept across frames by attachments; one pushed out of the cache lives on until its frame slot comes round
     VkFramebuffer device::make_framebuffer(VkRenderPass pass, const VkImageView* views, uint32_t count, uint32_t width,
                                            uint32_t height) {
-        constexpr size_t kKept = 64;
+        constexpr size_t max_cached_framebuffers = 64;
         {
             std::lock_guard lock(framebuffer_mutex_);
             for (cached_framebuffer& c : framebuffer_cache_)
@@ -2499,7 +2500,7 @@ namespace conduit::vk {
             slot_framebuffers_[slot_].push_back(fb);
             return fb;
         }
-        if (framebuffer_cache_.size() >= kKept) {
+        if (framebuffer_cache_.size() >= max_cached_framebuffers) {
             auto oldest = std::min_element(
                 framebuffer_cache_.begin(), framebuffer_cache_.end(),
                 [](const cached_framebuffer& a, const cached_framebuffer& b) { return a.used < b.used; });
@@ -2583,8 +2584,8 @@ namespace conduit::vk {
             for (int attempt = 0; attempt < 12 && !ok; attempt++)
                 ok = timeline_wait(*queues_[i].timeline, need[i], 10'000'000'000ull);
             if (!ok) {
-            report_error("frame wait did not complete");
-            lost_ = true;
+                report_error("frame wait did not complete");
+                lost_ = true;
             }
         }
         reset_slot(slot_);

@@ -68,7 +68,7 @@ namespace conduit::metal {
                 id<MTLTexture> texture = nil;
 #if TARGET_OS_OSX
                 if (use_mailbox())
-                    texture = mailbox_.acquire(layer_, width_, height_, drawable_, desc_.on_presented);
+                    texture = mailbox_.acquire(layer_, width_, height_, desc_.on_presented);
 #endif
                 if (!texture) {
                     drawable_ = [layer_ nextDrawable];
@@ -89,7 +89,11 @@ namespace conduit::metal {
                     drawable_mailbox::track(drawable_, desc_.on_presented);
 #endif
                     id<MTLCommandBuffer> cb = [device_.queue() commandBuffer];
+#if TARGET_OS_OSX
+                    mailbox_.present(cb, drawable_);
+#else
                     [cb presentDrawable:drawable_];
+#endif
                     // Graphics submission already fences frame resources.
                     device_.commit(cb, false);
                     drawable_ = nil;

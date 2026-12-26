@@ -212,6 +212,7 @@ namespace conduit::vk {
         void barrier(std::span<const texture_barrier> textures, std::span<const buffer_barrier> buffers) override;
         void uav_barrier(buffer_handle buffer) override;
         void uav_barrier(texture_handle texture) override;
+        void uav_barriers(std::span<const texture_handle> textures, std::span<const buffer_handle> buffers) override;
         void copy_buffer(buffer_handle dst, uint64_t dst_offset, buffer_handle src, uint64_t src_offset,
                          uint64_t size) override;
         void copy_buffer_to_texture(texture_handle dst, buffer_handle src,
@@ -220,6 +221,7 @@ namespace conduit::vk {
                                     std::span<const buffer_texture_copy> regions) override;
         void copy_texture(texture_handle dst, texture_handle src, std::span<const texture_copy> regions) override;
         bool generate_mips(texture_handle texture) override;
+        bool generate_sampled_mips(texture_handle texture, state initial) override;
         void fill_buffer(buffer_handle dst, uint64_t offset, uint64_t size, uint32_t value) override;
         void resolve_texture(texture_handle dst, texture_handle src) override;
         void begin_rendering(const rendering_desc& desc) override;
@@ -256,6 +258,9 @@ namespace conduit::vk {
         const list_counters& counters() const { return counters_; }
 
     private:
+        void record_barriers(std::span<const texture_barrier> textures, std::span<const buffer_barrier> buffers,
+                             uint32_t blit_levels);
+        bool record_mips(texture_handle texture, state initial, state final);
         void flush_bindings();
         void fail(const std::string& message);
 
@@ -263,6 +268,7 @@ namespace conduit::vk {
 
         int open_labels_ = 0;
         list_counters counters_;
+        VkImageMemoryBarrier2 storage_dependency(const texture_rec& texture) const;
         std::vector<VkImageMemoryBarrier2> barrier_images_;
         std::vector<VkBufferMemoryBarrier2> barrier_buffers_;
         queue_type queue_;
@@ -389,7 +395,7 @@ namespace conduit::vk {
 
         std::optional<bool> next_frame_ready() override;
         void begin_frame() override;
-        bool lost() const override {return lost_.load(std::memory_order_relaxed); }
+        bool lost() const override { return lost_.load(std::memory_order_relaxed); }
         void end_frame() override;
         uint64_t frame_number() const override { return frame_; }
         uint32_t frame_slot() const override { return slot_; }

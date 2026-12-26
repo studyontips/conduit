@@ -181,13 +181,14 @@ namespace conduit::gles {
         bind_group g;
         g.layout = desc.layout;
         g.entries.assign(desc.entries.begin(), desc.entries.end());
-        uint32_t highest = 0;
-        for (const bind_group_entry& e : g.entries)
-            highest = std::max(highest, e.binding + 1);
-        g.by_binding.assign(highest, -1);
-        for (size_t i = 0; i < g.entries.size(); i++)
-            g.by_binding[g.entries[i].binding] = static_cast<int32_t>(i);
-        return bind_groups_.alloc(std::move(g));
+        g.lookup.assign(g.entries);
+        g.per_frame = desc.per_frame;
+        const bind_group_handle h = bind_groups_.alloc(std::move(g));
+        if (desc.per_frame) {
+            std::lock_guard lock(frame_groups_mutex_);
+            frame_groups_[frame_slot()].push_back(h);
+        }
+        return h;
     }
 
     pipeline_layout_handle device::create_pipeline_layout(const pipeline_layout_desc& desc) {
@@ -256,6 +257,24 @@ namespace conduit::gles {
             return {};
         }
         return pipeline_layouts_.alloc(std::move(l));
+    }
+
+    uint32_t device::vertex_layout_of(const pipeline& p) {
+        vertex_layout_gl layout;
+        layout.attributes = p.attributes;
+        layout.attribute_count = p.attribute_count;
+        for (uint32_t s = 0; s < max_vertex_streams; s++)
+            if (p.stream_mask & (1u << s)) {
+                layout.strides[s] = p.streams[s].stride;
+                if (p.streams[s].step == vertex_step::instance)
+                    layout.instance_mask |= 1u << s;
+            }
+        std::lock_guard lock(program_mutex_);
+        const auto known = std::find(vertex_layouts_.begin(), vertex_layouts_.end(), layout);
+        const auto index = static_cast<uint32_t>(known - vertex_layouts_.begin());
+        if (known == vertex_layouts_.end())
+            vertex_layouts_.push_back(layout);
+        return index;
     }
 
     pipeline_handle device::create_graphics_pipeline(const graphics_pipeline_desc& desc) {
@@ -392,6 +411,7 @@ namespace conduit::gles {
                 }
                 p.stream_mask |= 1u << a.stream;
             }
+            p.vertex_layout = vertex_layout_of(p);
         }
 
         const program_key key{graphics ? graphics->vertex : shader_handle{},
@@ -490,7 +510,9 @@ namespace conduit::gles {
                         gl_.glGetShaderiv(s, GL_INFO_LOG_LENGTH, &length);
                         std::string log(static_cast<size_t>(std::max(length, 1)), '\0');
                         gl_.glGetShaderInfoLog(s, length, nullptr, log.data());
-                        report_error("GLSL compile failed (" + label + "):\n" + log + "\n--- source ---\n" + source);
+                        std::string message = "GLSL compile failed (";
+                        message.append(label).append("):\n").append(log).append("\n--- source ---\n").append(source);
+                        report_error(message);
                     }
                     if (compiled) {
                         GLint length = 0;

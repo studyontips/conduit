@@ -22,6 +22,13 @@ namespace conduit::d3d12 {
             return b;
         }
 
+        D3D12_RESOURCE_BARRIER storage_barrier(ID3D12Resource* resource) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            b.UAV.pResource = resource;
+            return b;
+        }
+
         void transition_texture(std::vector<D3D12_RESOURCE_BARRIER>& out, texture_rec& t, const subresource_range& r,
                                 D3D12_RESOURCE_STATES after) {
             if (t.simultaneous || t.states.is_uniform(after))
@@ -152,6 +159,10 @@ namespace conduit::d3d12 {
             if (device_.use_validator_ && (tb.src_queue == tb.dst_queue || queue_ == tb.src_queue))
                 device_.validator_.barrier(tb);
             const bool handoff = tb.src_queue != tb.dst_queue;
+            if (!handoff && tb.before == state::shader_write && tb.after == state::shader_write) {
+                out.push_back(storage_barrier(tex->resource.get()));
+                continue;
+            }
             // queue handoff goes through common: the releasing list parks the resource there, the acquiring one moves it on
             const D3D12_RESOURCE_STATES target =
                 handoff && queue_ == tb.src_queue ? D3D12_RESOURCE_STATE_COMMON : to_states(tb.after, queue_);
@@ -195,29 +206,32 @@ namespace conduit::d3d12 {
     }
 
     void cmd_list::uav_barrier(buffer_handle buffer) {
-        buffer_rec* b = device_.buffers_.get(buffer);
-        if (!b) {
-            fail("UavBarrier: unknown buffer");
-            return;
-        }
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        barrier.UAV.pResource = b->resource.get();
-        list_->ResourceBarrier(1, &barrier);
-        counters_.barriers++;
+        uav_barriers({}, std::span(&buffer, 1));
     }
 
     void cmd_list::uav_barrier(texture_handle texture) {
-        texture_rec* t = device_.textures_.get(texture);
-        if (!t) {
-            fail("UavBarrier: unknown texture");
-            return;
+        uav_barriers(std::span(&texture, 1), {});
+    }
+
+    void cmd_list::uav_barriers(std::span<const texture_handle> textures, std::span<const buffer_handle> buffers) {
+        auto& batch = barrier_scratch_;
+        batch.clear();
+        for (auto handle : textures) {
+            if (auto* texture = device_.textures_.get(handle))
+                batch.push_back(storage_barrier(texture->resource.get()));
+            else
+                fail("UavBarrier: unknown texture");
         }
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        barrier.UAV.pResource = t->resource.get();
-        list_->ResourceBarrier(1, &barrier);
-        counters_.barriers++;
+        for (auto handle : buffers) {
+            if (auto* buffer = device_.buffers_.get(handle))
+                batch.push_back(storage_barrier(buffer->resource.get()));
+            else
+                fail("UavBarrier: unknown buffer");
+        }
+        if (!batch.empty()) {
+            list_->ResourceBarrier(static_cast<UINT>(batch.size()), batch.data());
+            counters_.barriers += batch.size();
+        }
     }
 
     void cmd_list::copy_buffer(buffer_handle dst, uint64_t dst_offset, buffer_handle src, uint64_t src_offset,
@@ -346,7 +360,11 @@ namespace conduit::d3d12 {
             sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             sl.SubresourceIndex = subresource_index(r.src_mip, r.src_layer, 0, s->mips, s->layers);
             const D3D12_BOX box{r.src_x, r.src_y, 0, r.src_x + r.width, r.src_y + r.height, 1};
-            list_->CopyTextureRegion(&dl, r.dst_x, r.dst_y, 0, &sl, &box);
+            // A depth copy requires the entire source subresource and a null box.
+            const bool whole = s->desc.dim == texture_dim::tex2d && !r.src_x && !r.src_y &&
+                               r.width == mip_extent(s->desc.width, r.src_mip) &&
+                               r.height == mip_extent(s->desc.height, r.src_mip);
+            list_->CopyTextureRegion(&dl, r.dst_x, r.dst_y, 0, &sl, whole ? nullptr : &box);
         }
     }
 
@@ -485,6 +503,11 @@ namespace conduit::d3d12 {
                         flags |= D3D12_CLEAR_FLAG_STENCIL;
                     list_->ClearDepthStencilView(dsv, flags, a.clear_depth, a.clear_stencil, 0, nullptr);
                 }
+                if (!a.read_only && a.load == load_op::dont_care && !t->external && !t->simultaneous &&
+                    t->desc.format == format::d32_float && t->desc.dim == texture_dim::tex2d && t->mips == 1 &&
+                    t->layers == 1 && t->desc.samples == 1 && !a.mip && !a.layer &&
+                    t->states.is_uniform(D3D12_RESOURCE_STATE_DEPTH_WRITE))
+                    list_->DiscardResource(t->resource.get(), nullptr);
                 depth_format_ = t->desc.format;
                 if (!target_width_) {
                     target_width_ = mip_extent(t->desc.width, a.mip);
@@ -640,9 +663,7 @@ namespace conduit::d3d12 {
         const auto epoch = device_.group_epoch_.load(std::memory_order_relaxed);
         if (set < max_bind_groups && group && groups_[set] == group && !device_.use_validator_ &&
             group_epochs_[set] == epoch && offsets.size() == dynamic_counts_[set]) {
-            auto& cached = dynamic_offsets_[set];
-            if (!std::equal(offsets.begin(), offsets.end(), cached.begin())) {
-                std::copy(offsets.begin(), offsets.end(), cached.begin());
+            if (detail::update_dynamic_offsets(dynamic_offsets_[set], offsets)) {
                 dirty_sets_ |= 1u << set;
                 counters_.group_binds++;
             }
@@ -659,9 +680,6 @@ namespace conduit::d3d12 {
             return;
         }
         group_epochs_[set] = epoch;
-        if (device_.use_validator_)
-            validated_groups_[set].validate(group, device_.validator_,
-                                            [&] { return device_.validator_.expect_all(g->bound, "SetBindGroup"); });
         const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(offsets.size()), max_dynamic_offsets);
         if (groups_[set] == group && dynamic_counts_[set] == count &&
             std::equal(offsets.begin(), offsets.begin() + count, dynamic_offsets_[set].begin()))
@@ -800,6 +818,21 @@ namespace conduit::d3d12 {
     void cmd_list::flush_bindings() {
         if (!have_pipeline_)
             return;
+        // A barrier may transition resources between binding and dispatch (e.g. GPU culling).
+        if (device_.use_validator_) {
+            for (uint32_t i = 0; i < max_bind_groups; ++i) {
+                if (!(pipeline_.params.set_mask & (1u << i)) || !groups_[i])
+                    continue;
+                validated_groups_[i].validate(groups_[i], device_.validator_, [&] {
+                    const auto* group = device_.bind_groups_.get(groups_[i]);
+                    if (!group) {
+                        fail("draw or dispatch with a destroyed bind group");
+                        return false;
+                    }
+                    return device_.validator_.expect_all(group->bound, "Draw/Dispatch");
+                });
+            }
+        }
         if (invalid_) {
             invalid_ = false;
             if (pipeline_.pso) {
@@ -846,11 +879,8 @@ namespace conduit::d3d12 {
             return;
         const root_params& layout = pipeline_.params;
         if (dirty_sets_) {
-            for (uint32_t i = 0; i < max_bind_groups; i++) {
-                if (!(dirty_sets_ & (1u << i)))
-                    continue;
-                if (!(layout.set_mask & (1u << i)))
-                    continue;
+            for (uint32_t pending = dirty_sets_ & layout.set_mask; pending; pending &= pending - 1) {
+                const auto i = static_cast<uint32_t>(std::countr_zero(pending));
                 if (!groups_[i]) {
                     fail("draw with a destroyed or missing bind group at set " + std::to_string(i));
                     continue;

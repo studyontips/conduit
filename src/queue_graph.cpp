@@ -1,22 +1,35 @@
 #include <conduit/queue_graph.hpp>
 #include <algorithm>
-#include <unordered_set>
+#include <functional>
 
 namespace conduit {
-    namespace {
-        constexpr size_t lane(queue_type q) {
-            return static_cast<size_t>(q);
-        }
+    static constexpr size_t lane(queue_type queue) noexcept {
+        return static_cast<size_t>(queue);
     }
+
     bool queue_graph::compile(std::span<const queue_graph_node> nodes) {
-        history_.clear();
-        steps_.clear();
+        // Common buffer and texture slots stay on the stack. Collisions use the full resource ID.
+        struct resource_slot {
+            uint64_t key = 0;
+            history state;
+        };
+        std::array<resource_slot, 32> local{};
+        overflow_history_.clear();
+        const auto access_history = [&](uint64_t resource) -> history& {
+            const auto index = (resource ^ (resource >> 32)) % local.size();
+            auto& slot = local[index];
+            if (!slot.key || slot.key == resource) {
+                slot.key = resource;
+                return slot.state;
+            }
+            return overflow_history_[resource];
+        };
         const auto fail = [&] {
-            steps_.clear();
-            history_.clear();
+            schedule_.clear();
+            overflow_history_.clear();
             return false;
         };
-        steps_.resize(nodes.size());
+        schedule_.resize(nodes.size());
         using frontier = std::array<size_t, queue_count>;
         std::array<frontier, queue_count> waited{};
         for (auto& q : waited)
@@ -27,7 +40,7 @@ namespace conduit {
             const auto& node = nodes[i];
             if (lane(node.queue) >= queue_count || (node.wait_for_swapchain && node.queue != queue_type::graphics))
                 return fail();
-            auto& step = steps_[i];
+            auto& step = schedule_[i];
             step.waits.fill(no_queue_node);
             step.signal = false;
             const auto depend = [&](size_t previous) {
@@ -48,7 +61,7 @@ namespace conduit {
             for (const auto& use : node.uses) {
                 if (!use.resource || (use.access != queue_access::read && use.access != queue_access::write))
                     return fail();
-                auto& h = history_[use.resource];
+                auto& h = access_history(use.resource);
                 depend(h.writer);
                 if (use.access == queue_access::write) {
                     for (const auto reader : h.readers)
@@ -79,7 +92,7 @@ namespace conduit {
                 const auto previous = step.waits[q];
                 if (previous == no_queue_node)
                     continue;
-                steps_[previous].signal = true;
+                schedule_[previous].signal = true;
                 for (size_t p = 0; p < queue_count; ++p) {
                     const auto value = ancestry_[previous][p];
                     if (value != no_queue_node && !covers(inherited[p], value))
@@ -99,19 +112,25 @@ namespace conduit {
         const auto& caps = dev.caps().features;
         std::array<size_t, queue_count> last;
         last.fill(no_queue_node);
-        std::unordered_set<command_list*> unique;
+        command_scratch_.clear();
         for (size_t i = 0; i < nodes.size(); ++i) {
             const auto& n = nodes[i];
             if (n.lists.empty() || (n.queue == queue_type::compute && !caps.async_compute) ||
                 (n.queue == queue_type::copy && !caps.dedicated_copy_queue))
                 return false;
             for (auto* list : n.lists)
-                if (!list || list->queue() != n.queue || !unique.insert(list).second)
+                if (!list || list->queue() != n.queue)
                     return false;
+            command_scratch_.insert(command_scratch_.end(), n.lists.begin(), n.lists.end());
             last[lane(n.queue)] = i;
             if (!caps.gpu_queue_waits &&
-                std::ranges::any_of(steps_[i].waits, [](size_t w) { return w != no_queue_node; }))
+                std::ranges::any_of(schedule_[i].waits, [](size_t w) { return w != no_queue_node; }))
                 return false;
+        }
+        // Only the scratch copy is sorted. Submission order comes from the original nodes.
+        std::sort(command_scratch_.begin(), command_scratch_.end(), std::less<command_list*>{});
+        if (std::adjacent_find(command_scratch_.begin(), command_scratch_.end()) != command_scratch_.end()) {
+            return false;
         }
         for (size_t q = 0; q < queue_count; ++q) {
             if (last[q] == no_queue_node || !timelines[q].fence)
@@ -119,41 +138,40 @@ namespace conduit {
             for (size_t p = 0; p < q; ++p)
                 if (last[p] != no_queue_node && timelines[p].fence == timelines[q].fence)
                     return false;
-            steps_[last[q]].signal = true;
+            schedule_[last[q]].signal = true;
         }
         auto next = timelines;
-        values_.assign(nodes.size(), 0);
+        signal_values_.assign(nodes.size(), 0);
         for (size_t i = 0; i < nodes.size(); ++i) {
-            if (!steps_[i].signal)
+            if (!schedule_[i].signal)
                 continue;
             auto& t = next[lane(nodes[i].queue)];
             if (!t.fence || t.value == UINT64_MAX)
                 return false;
-            values_[i] = ++t.value;
+            signal_values_[i] = ++t.value;
         }
-        // Reserve before submitting so merged-list construction cannot allocate.
-        lists_.reserve(unique.size());
+        // Validation already grew the scratch buffer to fit every merged batch.
         for (size_t i = 0; i < nodes.size();) {
             const auto& first = nodes[i];
             std::array<fence_op, queue_count> waits{};
             size_t count = 0;
             for (size_t q = 0; q < queue_count; ++q) {
-                const auto previous = steps_[i].waits[q];
+                const auto previous = schedule_[i].waits[q];
                 if (previous != no_queue_node)
-                    waits[count++] = {timelines[q].fence, values_[previous]};
+                    waits[count++] = {timelines[q].fence, signal_values_[previous]};
             }
             size_t end = i + 1;
-            while (end < nodes.size() && nodes[end].queue == first.queue && !steps_[end - 1].signal &&
+            while (end < nodes.size() && nodes[end].queue == first.queue && !schedule_[end - 1].signal &&
                    (!nodes[end].wait_for_swapchain || first.wait_for_swapchain) &&
-                   std::ranges::all_of(steps_[end].waits, [](size_t w) { return w == no_queue_node; }))
+                   std::ranges::all_of(schedule_[end].waits, [](size_t w) { return w == no_queue_node; }))
                 ++end;
-            const auto signal = fence_op{timelines[lane(first.queue)].fence, values_[end - 1]};
+            const auto signal = fence_op{timelines[lane(first.queue)].fence, signal_values_[end - 1]};
             auto lists = first.lists;
             if (end != i + 1) {
-                lists_.clear();
+                command_scratch_.clear();
                 for (size_t k = i; k < end; ++k)
-                    lists_.insert(lists_.end(), nodes[k].lists.begin(), nodes[k].lists.end());
-                lists = lists_;
+                    command_scratch_.insert(command_scratch_.end(), nodes[k].lists.begin(), nodes[k].lists.end());
+                lists = command_scratch_;
             }
             dev.submit(first.queue, {lists,
                                      {waits.data(), count},

@@ -836,7 +836,11 @@ namespace conduit::gles {
         thread_.post([this, h] { bind_layouts_.free(h); });
     }
     void device::destroy(bind_group_handle h) {
-        thread_.post([this, h] { bind_groups_.free(h); });
+        thread_.post([this, h] {
+            const bind_group* g = bind_groups_.get(h);
+            if (g && !g->per_frame)
+                bind_groups_.free(h);
+        });
     }
     void device::destroy(pipeline_layout_handle h) {
         thread_.post([this, h] {
@@ -956,39 +960,27 @@ namespace conduit::gles {
         return b && !b->shadow.empty() ? b->shadow.data() : nullptr;
     }
 
-    // upload memory is plain memory until flushed: the range is copied now, so the application may write on, and
-    // reaches the buffer in order with the work submitted before and after
+    // the GL thread uploads the range straight from the mapped memory, in order with the work submitted before and
+    // after. as on the other backends, it may be written again once that work is done
     void device::flush(buffer_handle handle, uint64_t offset, uint64_t size) {
-        buffer* b = buffers_.get(handle);
+        const buffer* b = buffers_.get(handle);
         if (!b || b->shadow.empty() || b->desc.memory == memory_class::readback || !b->has_gl)
             return;
         const uint64_t lo = std::min<uint64_t>(offset & ~uint64_t{3}, b->size);
         const uint64_t hi = std::min(align_up(offset + (size ? size : b->size - lo), 4), b->size);
         if (hi <= lo)
             return;
-#ifdef __EMSCRIPTEN__
-        // WebGL's command thread executes inline, so bufferSubData consumes the shadow
-        // before this call returns. Native GLES must keep its deferred snapshot.
-        if (!b->gl)
-            return;
-        b->flushed = true;
-        bind_transfer_buffer(GL_COPY_WRITE_BUFFER, b->gl);
-        gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(lo), static_cast<GLsizeiptr>(hi - lo),
-                            b->shadow.data() + lo);
-        return;
-#endif
-        auto copy = upload_snapshots_.copy_unique(b->shadow.data() + lo, static_cast<size_t>(hi - lo));
-        thread_.post([this, handle, lo, copy = std::move(copy)] {
+        thread_.post([this, handle, lo, hi] {
             buffer* target = buffers_.get(handle);
             if (!target || !target->gl)
                 return;
             target->flushed = true;
             if (target->mapped && target->last_flush_frame <= gpu_completed_frame_) {
-                std::memcpy(target->mapped + lo, copy->data(), copy->size());
+                std::memcpy(target->mapped + lo, target->shadow.data() + lo, static_cast<size_t>(hi - lo));
             } else {
                 bind_transfer_buffer(GL_COPY_WRITE_BUFFER, target->gl);
                 gl_.glBufferSubData(GL_COPY_WRITE_BUFFER, static_cast<GLintptr>(lo),
-                                    static_cast<GLsizeiptr>(copy->size()), copy->data());
+                                    static_cast<GLsizeiptr>(hi - lo), target->shadow.data() + lo);
             }
             target->last_flush_frame = current_gl_frame_;
         });
@@ -1139,7 +1131,16 @@ namespace conduit::gles {
         const uint64_t behind = std::max(1u, options_.frames_in_flight);
         if (frame_ > behind && !wait_now(frame_fence_, frame_ - behind, 10'000'000'000ull))
             report_error("begin_frame waited 10 seconds for the GL thread to finish an earlier frame");
-        thread_.post([this, slot = frame_slot()] { switch_gl_slot(slot); });
+        std::vector<bind_group_handle> groups;
+        {
+            std::lock_guard lock(frame_groups_mutex_);
+            groups.swap(frame_groups_[frame_slot()]);
+        }
+        thread_.post([this, slot = frame_slot(), groups = std::move(groups)] {
+            for (const bind_group_handle h : groups)
+                bind_groups_.free(h);
+            switch_gl_slot(slot);
+        });
     }
 
     void device::end_frame() {

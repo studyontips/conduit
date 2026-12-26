@@ -1,5 +1,6 @@
 #pragma once
 #include <conduit/device.hpp>
+#include "d3d12/mip_views.hpp"
 #include "common/command_state.hpp"
 #include "common/binding_lookup.hpp"
 #include "common/counters.hpp"
@@ -39,6 +40,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace conduit::d3d12 {
@@ -134,6 +136,7 @@ namespace conduit::d3d12 {
         DXGI_FORMAT dsv_format = DXGI_FORMAT_UNKNOWN;
         uint32_t planes = 1;
         uint32_t default_srv = UINT32_MAX;
+        uint32_t mip_offset = mip_views::invalid;
         uint32_t mips = 1;
         uint32_t layers = 1;
         bool external = false;
@@ -259,6 +262,7 @@ namespace conduit::d3d12 {
         void barrier(std::span<const texture_barrier> textures, std::span<const buffer_barrier> buffers) override;
         void uav_barrier(buffer_handle buffer) override;
         void uav_barrier(texture_handle texture) override;
+        void uav_barriers(std::span<const texture_handle> textures, std::span<const buffer_handle> buffers) override;
         void copy_buffer(buffer_handle dst, uint64_t dst_offset, buffer_handle src, uint64_t src_offset,
                          uint64_t size) override;
         void copy_buffer_to_texture(texture_handle dst, buffer_handle src,
@@ -267,6 +271,7 @@ namespace conduit::d3d12 {
                                     std::span<const buffer_texture_copy> regions) override;
         void copy_texture(texture_handle dst, texture_handle src, std::span<const texture_copy> regions) override;
         bool generate_mips(texture_handle texture) override;
+        bool generate_sampled_mips(texture_handle texture, state initial) override;
         void fill_buffer(buffer_handle dst, uint64_t offset, uint64_t size, uint32_t value) override;
         void resolve_texture(texture_handle dst, texture_handle src) override;
         void begin_rendering(const rendering_desc& desc) override;
@@ -301,6 +306,7 @@ namespace conduit::d3d12 {
         const list_counters& counters() const { return counters_; }
 
     private:
+        bool record_mips(texture_handle texture, state initial, state final);
         void flush_bindings();
         void fail(const std::string& message);
         void transition(ID3D12Resource* resource, UINT subresource, D3D12_RESOURCE_STATES before,
@@ -542,6 +548,12 @@ namespace conduit::d3d12 {
         cpu_descriptor_pool rtv_pool_, dsv_pool_, srv_pool_, buffer_view_pool_;
         range_heap resource_heap_, sampler_heap_;
         std::mutex view_mutex_;
+        D3D12_CPU_DESCRIPTOR_HANDLE render_view_locked(texture_rec& tex, uint32_t mip, uint32_t layer, bool depth,
+                                                       bool read_only);
+        mip_views mip_views_;
+        std::array<D3D12_CPU_DESCRIPTOR_HANDLE, mip_views::capacity> mip_targets_{};
+        uint32_t mip_base_ = 0;
+        bool mip_descriptors(texture_rec& texture, uint32_t& base);
 
         friend class cmd_list;
 
@@ -573,8 +585,13 @@ namespace conduit::d3d12 {
         // stripe of their name, so compile threads load different pipelines at once. stores and
         // serialization stay under library_mutex_ so a serialized size cannot change before the copy
         std::mutex library_mutex_;
-        std::array<std::mutex, 8> library_load_mutex_;
-        std::mutex& load_mutex(uint64_t key) { return library_load_mutex_[key % library_load_mutex_.size()]; }
+        struct library_stripe {
+            std::mutex mutex;
+            std::unordered_set<std::wstring> stored;
+        };
+        std::array<library_stripe, 8> library_stripes_;
+        library_stripe& stripe_for(uint64_t key) { return library_stripes_[key % library_stripes_.size()]; }
+        void store_pipeline(uint64_t key, const std::wstring& name, ID3D12PipelineState* pipeline);
 
         struct pipeline_job;
         void run_pipeline_job(pipeline_job& job);

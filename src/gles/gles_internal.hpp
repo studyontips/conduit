@@ -4,11 +4,11 @@
 #include "common/counters.hpp"
 #include "common/command_bytes.hpp"
 #include "common/handle_pool.hpp"
-#include "common/snapshot_pool.hpp"
 #include "common/util.hpp"
 #include "common/upload_pages.hpp"
 #include "gles/gles_gl.hpp"
 #include "gles/recorded_state.hpp"
+#include "common/group_entry_lookup.hpp"
 #include "gles/gl_thread.hpp"
 #include "gles/gles_platform.hpp"
 
@@ -100,12 +100,10 @@ namespace conduit::gles {
     struct bind_group {
         bind_layout_handle layout;
         std::vector<bind_group_entry> entries;
-        // entry index by binding number, -1 when the group has none
-        std::vector<int32_t> by_binding;
+        detail::gl_group_entry_lookup lookup;
+        bool per_frame = false;
 
-        const bind_group_entry* find(uint32_t binding) const {
-            return binding < by_binding.size() && by_binding[binding] >= 0 ? &entries[by_binding[binding]] : nullptr;
-        }
+        const bind_group_entry* find(uint32_t binding) const { return lookup.find(entries, binding); }
     };
 
     // where one descriptor of a pipeline layout ends up in GL
@@ -173,6 +171,16 @@ namespace conduit::gles {
         bool normalized = false;
         bool integer = false;
         uint32_t offset = 0;
+        bool operator==(const vertex_attribute_gl&) const = default;
+    };
+
+    // what the vertex arrays of a pipeline depend on besides the bound buffers
+    struct vertex_layout_gl {
+        std::array<vertex_attribute_gl, max_vertex_attributes> attributes{};
+        std::array<uint32_t, max_vertex_streams> strides{};
+        uint32_t attribute_count = 0;
+        uint32_t instance_mask = 0;
+        bool operator==(const vertex_layout_gl&) const = default;
     };
 
     // one sampler2D of the translated program: a texture and the sampler it is used with
@@ -197,6 +205,8 @@ namespace conduit::gles {
         uint32_t stream_count = 0;
         // the streams any attribute reads
         uint32_t stream_mask = 0;
+        // equal for pipelines whose vertex arrays are specified the same way
+        uint32_t vertex_layout = 0;
         std::vector<combined_sampler> samplers;
         uint32_t color_count = 0;
         bool front_first = true;
@@ -361,6 +371,8 @@ namespace conduit::gles {
         bool scissor_test = false;
         pipeline_state state;
         bool state_valid = false;
+        // kept by the context while culling is off
+        GLenum cull_face = 0;
         bool read_only_depth = false;
         GLenum active_unit = ~0u;
         std::array<GLuint, 48> unit_texture{};
@@ -386,6 +398,7 @@ namespace conduit::gles {
             scissor_test = false;
             state = pipeline_state{};
             state_valid = false;
+            cull_face = 0;
             active_unit = ~0u;
             unit_texture.fill(~0u);
             unit_target.fill(~0u);
@@ -564,11 +577,11 @@ namespace conduit::gles {
         bool format_supported(format f) const;
         // GL thread: drops a pipeline's use of its program and deletes the program after its last user
         void release_program(GLuint program);
+        uint32_t vertex_layout_of(const pipeline& p);
         void forget_programs(shader_handle shader);
         void forget_programs(pipeline_layout_handle layout);
 
         gl_thread thread_;
-        conduit::detail::snapshot_pool upload_snapshots_;
         std::unique_ptr<gl_context> context_;
         gl_api gl_;
         gl_features features_;
@@ -633,6 +646,7 @@ namespace conduit::gles {
         std::mutex program_mutex_;
         std::map<program_key, shared_program> programs_;
         std::unordered_map<GLuint, uint32_t> program_users_;
+        std::vector<vertex_layout_gl> vertex_layouts_;
 
         std::mutex fence_mutex_;
         std::condition_variable fence_cv_;
@@ -641,7 +655,7 @@ namespace conduit::gles {
         std::mutex stream_pool_mutex_;
         std::vector<detail::command_bytes> stream_pool_;
         size_t stream_pool_bytes_ = 0;
-        static constexpr size_t stream_pool_budget_ = 64u << 20;
+        static constexpr size_t stream_pool_budget = 64u << 20;
 
     public:
         detail::command_bytes take_stream() {
@@ -656,7 +670,7 @@ namespace conduit::gles {
         void recycle_streams(std::span<detail::command_bytes> streams) {
             std::lock_guard lock(stream_pool_mutex_);
             for (auto& s : streams)
-                if (stream_pool_.size() < 32 && s.capacity() <= stream_pool_budget_ - stream_pool_bytes_) {
+                if (stream_pool_.size() < 32 && s.capacity() <= stream_pool_budget - stream_pool_bytes_) {
                     stream_pool_bytes_ += s.capacity();
                     s.clear();
                     stream_pool_.push_back(std::move(s));
@@ -677,6 +691,8 @@ namespace conduit::gles {
         std::atomic<uint32_t> live_textures_{0};
         uint64_t frame_ = 0;
         fence_handle frame_fence_;
+        std::mutex frame_groups_mutex_;
+        std::array<std::vector<bind_group_handle>, 4> frame_groups_;
         bool closing_ = false;
         uint32_t max_uniform_bindings_ = 24;
         uint32_t max_texture_units_ = 32;
